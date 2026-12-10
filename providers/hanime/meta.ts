@@ -1,5 +1,5 @@
 import { Info, Link, ProviderContext } from "../types";
-import { extractSlug, getSearchDatabase, resolveBaseUrl } from "./hanimeApi";
+import { extractSlug, getSearchDatabase, HSTREAM_BASE, resolveBaseUrl } from "./hanimeApi";
 
 function stripHtml(html: string): string {
   return html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
@@ -35,7 +35,14 @@ export const getMeta = async function ({
       : `${baseUrl}${link.startsWith("/") ? "" : "/"}${link}`;
 
     // 1. Primary: lookup in search_hvs database (avoids Cloudflare 403 on hanime.tv HTML)
-    const db = await getSearchDatabase(providerContext.axios);
+    const isHstreamUrl = targetUrl.includes("hstream.moe");
+    const db = isHstreamUrl
+      ? []
+      : await getSearchDatabase(
+          providerContext.axios,
+          undefined,
+          providerContext.commonHeaders
+        );
     const current = db.find((item) => item.slug === slug);
 
     if (current) {
@@ -86,12 +93,14 @@ export const getMeta = async function ({
       };
     }
 
-    // 2. Fallback: scrape HTML (e.g. if user configured an unblocked mirror)
+    // 2. Fallback: scrape HTML (e.g. hstream.moe or unblocked hanime.tv mirror)
+    const activeOrigin = isHstreamUrl ? HSTREAM_BASE : baseUrl;
     const res = await providerContext.axios.get(targetUrl, {
       headers: {
         ...providerContext.commonHeaders,
-        Referer: baseUrl,
+        Referer: `${activeOrigin}/`,
       },
+      timeout: 15000,
     });
 
     const $ = providerContext.cheerio.load(res.data);
@@ -101,6 +110,7 @@ export const getMeta = async function ({
       $("h1").first().text().trim();
     title = title
       .replace(/\s*-\s*hanime\.tv\s*$/i, "")
+      .replace(/\s*-\s*hstream\.moe\s*$/i, "")
       .replace(/^Watch\s+/i, "")
       .replace(/\s+Hentai Video.*$/i, "")
       .trim();
@@ -112,19 +122,29 @@ export const getMeta = async function ({
       $(".description, .synopsis, p").first().text().trim() ||
       "";
 
-    const image =
+    let image =
       $("meta[property='og:image']").attr("content") ||
       $("meta[name='twitter:image']").attr("content") ||
       $("img[src*='covers'], img[src*='posters']").first().attr("src") ||
       "";
+    if (image && !image.startsWith("http")) {
+      image = `${activeOrigin}${image.startsWith("/") ? "" : "/"}${image}`;
+    }
 
     const franchiseLinks: { title: string; link: string; type?: "movie" | "series" }[] = [];
     const seenLinks = new Set<string>();
 
-    $("a[href^='/videos/hentai/']").each((_: number, el: any) => {
+    const linkSelector = isHstreamUrl
+      ? "a[href*='/hentai/']"
+      : "a[href^='/videos/hentai/']";
+
+    $(linkSelector).each((_: number, el: any) => {
       const href = $(el).attr("href");
       if (!href) return;
-      const fullHref = href.startsWith("http") ? href : `${baseUrl}${href}`;
+      if (isHstreamUrl && !/\/hentai\/[a-z0-9-]+-\d+$/i.test(href)) return;
+      const fullHref = href.startsWith("http")
+        ? href
+        : `${activeOrigin}${href.startsWith("/") ? "" : "/"}${href}`;
       if (seenLinks.has(fullHref)) return;
       seenLinks.add(fullHref);
 

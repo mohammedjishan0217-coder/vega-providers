@@ -1,56 +1,414 @@
 import { ProviderContext, Stream, TextTracks } from "../types";
-import { extractSlug, resolveBaseUrl } from "./hanimeApi";
+import { extractSlug, HSTREAM_BASE, resolveBaseUrl } from "./hanimeApi";
 
 const INSECURE_SECRET = "htv-insecure-handshake-v1";
 const INSECURE_AAD = "htv-insecure-v1";
-const HSTREAM_BASE = "https://hstream.moe";
+
+// ============================================================================
+// Pure-JS UTF-8, Base64URL, SHA-256 & AES-256-GCM (Hermes / JSC / Sandbox safe)
+// ============================================================================
+
+function utf8Encode(str: string): Uint8Array {
+  if (typeof TextEncoder !== "undefined") {
+    return new TextEncoder().encode(str);
+  }
+  const out: number[] = [];
+  for (let i = 0; i < str.length; i++) {
+    let c = str.charCodeAt(i);
+    if (c < 0x80) {
+      out.push(c);
+    } else if (c < 0x800) {
+      out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+    } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < str.length) {
+      const c2 = str.charCodeAt(++i);
+      const cp = 0x10000 + ((c & 0x3ff) << 10) + (c2 & 0x3ff);
+      out.push(
+        0xf0 | (cp >> 18),
+        0x80 | ((cp >> 12) & 0x3f),
+        0x80 | ((cp >> 6) & 0x3f),
+        0x80 | (cp & 0x3f)
+      );
+    } else {
+      out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+    }
+  }
+  return new Uint8Array(out);
+}
+
+function utf8Decode(bytes: Uint8Array): string {
+  if (typeof TextDecoder !== "undefined") {
+    return new TextDecoder().decode(bytes);
+  }
+  let out = "";
+  let i = 0;
+  while (i < bytes.length) {
+    const b0 = bytes[i++];
+    if (b0 < 0x80) {
+      out += String.fromCharCode(b0);
+    } else if (b0 < 0xe0) {
+      const b1 = bytes[i++] & 0x3f;
+      out += String.fromCharCode(((b0 & 0x1f) << 6) | b1);
+    } else if (b0 < 0xf0) {
+      const b1 = bytes[i++] & 0x3f;
+      const b2 = bytes[i++] & 0x3f;
+      out += String.fromCharCode(((b0 & 0x0f) << 12) | (b1 << 6) | b2);
+    } else {
+      const b1 = bytes[i++] & 0x3f;
+      const b2 = bytes[i++] & 0x3f;
+      const b3 = bytes[i++] & 0x3f;
+      const cp = ((b0 & 0x07) << 18) | (b1 << 12) | (b2 << 6) | b3 - 0x10000;
+      out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+    }
+  }
+  return out;
+}
+
+const B64_CHARS =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 function toBase64Url(buf: ArrayBuffer | Uint8Array): string {
-  let bin = "";
-  const bytes = new Uint8Array(buf);
-  for (let i = 0; i < bytes.byteLength; i++) {
-    bin += String.fromCharCode(bytes[i]);
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  let res = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i];
+    const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    const triplet = (b0 << 16) | (b1 << 8) | b2;
+    res += B64_CHARS[(triplet >> 18) & 63];
+    res += B64_CHARS[(triplet >> 12) & 63];
+    if (i + 1 < bytes.length) res += B64_CHARS[(triplet >> 6) & 63];
+    if (i + 2 < bytes.length) res += B64_CHARS[triplet & 63];
   }
-  if (typeof btoa === "function") {
-    return btoa(bin)
-      .replace(/\+/g, "-")
-      .replace(/\//g, "_")
-      .replace(/=+$/g, "");
-  }
-  return Buffer.from(bin, "binary")
-    .toString("base64")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/g, "");
+  return res.replace(/\+/g, "-").replace(/\//g, "_");
 }
 
 function fromBase64Url(str: string): Uint8Array {
-  let p = str.replace(/-/g, "+").replace(/_/g, "/");
-  while (p.length % 4) p += "=";
-  if (typeof atob === "function") {
-    const bin = atob(p);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return bytes;
+  const clean = str.replace(/-/g, "+").replace(/_/g, "/").replace(/=+$/, "");
+  const out: number[] = [];
+  for (let i = 0; i < clean.length; i += 4) {
+    const c0 = B64_CHARS.indexOf(clean[i]);
+    const c1 = B64_CHARS.indexOf(clean[i + 1]);
+    const c2 = i + 2 < clean.length ? B64_CHARS.indexOf(clean[i + 2]) : -1;
+    const c3 = i + 3 < clean.length ? B64_CHARS.indexOf(clean[i + 3]) : -1;
+    out.push((c0 << 2) | (c1 >> 4));
+    if (c2 !== -1) out.push(((c1 & 15) << 4) | (c2 >> 2));
+    if (c3 !== -1) out.push(((c2 & 3) << 6) | c3);
   }
-  const bin = Buffer.from(p, "base64").toString("binary");
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return bytes;
+  return new Uint8Array(out);
+}
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
+  0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+  0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+  0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+  0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+  0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+  0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+  0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+  0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function sha256BytesPure(msg: Uint8Array): Uint8Array {
+  const bitLen = msg.length * 8;
+  const padLen = ((msg.length + 8) >> 6) * 64 + 64;
+  const padded = new Uint8Array(padLen);
+  padded.set(msg);
+  padded[msg.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(padLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const w = new Uint32Array(64);
+  for (let offset = 0; offset < padLen; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 =
+        ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^
+        ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^
+        (w[i - 15] >>> 3);
+      const s1 =
+        ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^
+        ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^
+        (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  const out = new Uint8Array(32);
+  const outView = new DataView(out.buffer);
+  outView.setUint32(0, h0, false);
+  outView.setUint32(4, h1, false);
+  outView.setUint32(8, h2, false);
+  outView.setUint32(12, h3, false);
+  outView.setUint32(16, h4, false);
+  outView.setUint32(20, h5, false);
+  outView.setUint32(24, h6, false);
+  outView.setUint32(28, h7, false);
+  return out;
 }
 
 async function sha256Hex(str: string): Promise<string> {
+  const msg = utf8Encode(str);
   if (typeof crypto !== "undefined" && crypto.subtle) {
-    const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(str));
-    return Array.from(new Uint8Array(buf))
-      .map((b) => b.toString(16).padStart(2, "0"))
-      .join("");
+    try {
+      const buf = await crypto.subtle.digest("SHA-256", msg as any);
+      return Array.from(new Uint8Array(buf))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+    } catch {}
   }
-  try {
-    const nodeCrypto = require("crypto");
-    return nodeCrypto.createHash("sha256").update(str).digest("hex");
-  } catch {}
-  throw new Error("SHA-256 not available in runtime");
+  const digest = sha256BytesPure(msg);
+  let hex = "";
+  for (let i = 0; i < digest.length; i++) {
+    hex += digest[i].toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+// Pure-JS AES-256 + GCM
+const AES_SBOX = new Uint8Array([
+  0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+  0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+  0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+  0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+  0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+  0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+  0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+  0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+  0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+  0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+  0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+  0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+  0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+  0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+  0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+  0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+]);
+
+const AES_RCON = new Uint8Array([0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40]);
+
+function xtime(a: number): number {
+  return ((a << 1) ^ ((a & 0x80) ? 0x1b : 0)) & 0xff;
+}
+
+function aes256ExpandKey(key: Uint8Array): Uint8Array {
+  const rk = new Uint8Array(240);
+  rk.set(key);
+  let bytes = 32;
+  let rconIdx = 0;
+  while (bytes < 240) {
+    let t0 = rk[bytes - 4];
+    let t1 = rk[bytes - 3];
+    let t2 = rk[bytes - 2];
+    let t3 = rk[bytes - 1];
+    if (bytes % 32 === 0) {
+      const nt0 = AES_SBOX[t1] ^ AES_RCON[rconIdx++];
+      t1 = AES_SBOX[t2];
+      t2 = AES_SBOX[t3];
+      t3 = AES_SBOX[t0];
+      t0 = nt0;
+    } else if (bytes % 32 === 16) {
+      t0 = AES_SBOX[t0];
+      t1 = AES_SBOX[t1];
+      t2 = AES_SBOX[t2];
+      t3 = AES_SBOX[t3];
+    }
+    rk[bytes] = rk[bytes - 32] ^ t0;
+    rk[bytes + 1] = rk[bytes - 31] ^ t1;
+    rk[bytes + 2] = rk[bytes - 30] ^ t2;
+    rk[bytes + 3] = rk[bytes - 29] ^ t3;
+    bytes += 4;
+  }
+  return rk;
+}
+
+function aes256EncryptBlock(block: Uint8Array, rk: Uint8Array): Uint8Array {
+  const s = new Uint8Array(block);
+  for (let i = 0; i < 16; i++) s[i] ^= rk[i];
+
+  for (let round = 1; round <= 14; round++) {
+    // SubBytes
+    for (let i = 0; i < 16; i++) s[i] = AES_SBOX[s[i]];
+    // ShiftRows
+    let t = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t;
+    t = s[2]; s[2] = s[10]; s[10] = t;
+    t = s[6]; s[6] = s[14]; s[14] = t;
+    t = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t;
+    // MixColumns (skip in round 14)
+    if (round < 14) {
+      for (let c = 0; c < 16; c += 4) {
+        const a0 = s[c], a1 = s[c + 1], a2 = s[c + 2], a3 = s[c + 3];
+        const xorAll = a0 ^ a1 ^ a2 ^ a3;
+        s[c] = a0 ^ xorAll ^ xtime(a0 ^ a1);
+        s[c + 1] = a1 ^ xorAll ^ xtime(a1 ^ a2);
+        s[c + 2] = a2 ^ xorAll ^ xtime(a2 ^ a3);
+        s[c + 3] = a3 ^ xorAll ^ xtime(a3 ^ a0);
+      }
+    }
+    const rOff = round * 16;
+    for (let i = 0; i < 16; i++) s[i] ^= rk[rOff + i];
+  }
+  return s;
+}
+
+function gfMul128(x: Uint8Array, y: Uint8Array): Uint8Array {
+  const z = new Uint8Array(16);
+  const v = new Uint8Array(y);
+  for (let i = 0; i < 128; i++) {
+    if ((x[i >> 3] >> (7 - (i & 7))) & 1) {
+      for (let j = 0; j < 16; j++) z[j] ^= v[j];
+    }
+    const lsb = v[15] & 1;
+    for (let j = 15; j > 0; j--) {
+      v[j] = (v[j] >> 1) | ((v[j - 1] & 1) << 7);
+    }
+    v[0] >>= 1;
+    if (lsb) v[0] ^= 0xe1;
+  }
+  return z;
+}
+
+function ghash(h: Uint8Array, aad: Uint8Array, ciphertext: Uint8Array): Uint8Array {
+  let y = new Uint8Array(16);
+  const feed = (buf: Uint8Array) => {
+    for (let i = 0; i < buf.length; i += 16) {
+      const block = new Uint8Array(16);
+      block.set(buf.subarray(i, Math.min(i + 16, buf.length)));
+      for (let j = 0; j < 16; j++) y[j] ^= block[j];
+      y = gfMul128(y, h);
+    }
+  };
+  feed(aad);
+  feed(ciphertext);
+  const lenBlock = new Uint8Array(16);
+  const view = new DataView(lenBlock.buffer);
+  view.setUint32(4, (aad.length * 8) >>> 0, false);
+  view.setUint32(12, (ciphertext.length * 8) >>> 0, false);
+  for (let j = 0; j < 16; j++) y[j] ^= lenBlock[j];
+  return gfMul128(y, h);
+}
+
+function gcmCtrCrypt(rk: Uint8Array, j0: Uint8Array, input: Uint8Array): Uint8Array {
+  const out = new Uint8Array(input.length);
+  const cb = new Uint8Array(j0);
+  for (let offset = 0; offset < input.length; offset += 16) {
+    // Increment rightmost 32 bits
+    let carry = 1;
+    for (let k = 15; k >= 12 && carry; k--) {
+      const sum = cb[k] + carry;
+      cb[k] = sum & 0xff;
+      carry = sum >> 8;
+    }
+    const ks = aes256EncryptBlock(cb, rk);
+    const len = Math.min(16, input.length - offset);
+    for (let i = 0; i < len; i++) {
+      out[offset + i] = input[offset + i] ^ ks[i];
+    }
+  }
+  return out;
+}
+
+function randomBytes12(): Uint8Array {
+  const iv = new Uint8Array(12);
+  if (typeof crypto !== "undefined" && crypto.getRandomValues) {
+    crypto.getRandomValues(iv);
+    return iv;
+  }
+  for (let i = 0; i < 12; i++) {
+    iv[i] = Math.floor(Math.random() * 256);
+  }
+  return iv;
+}
+
+function gcmEncryptPure(
+  plaintext: Uint8Array,
+  rawKey: Uint8Array,
+  iv: Uint8Array,
+  aad: Uint8Array
+): { ciphertext: Uint8Array; tag: Uint8Array } {
+  const rk = aes256ExpandKey(rawKey);
+  const h = aes256EncryptBlock(new Uint8Array(16), rk);
+  const j0 = new Uint8Array(16);
+  j0.set(iv);
+  j0[15] = 1;
+  const ciphertext = gcmCtrCrypt(rk, j0, plaintext);
+  const s = ghash(h, aad, ciphertext);
+  const ej0 = aes256EncryptBlock(j0, rk);
+  const tag = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) tag[i] = s[i] ^ ej0[i];
+  return { ciphertext, tag };
+}
+
+function gcmDecryptPure(
+  ciphertext: Uint8Array,
+  tag: Uint8Array,
+  rawKey: Uint8Array,
+  iv: Uint8Array,
+  aad: Uint8Array
+): Uint8Array {
+  const rk = aes256ExpandKey(rawKey);
+  const h = aes256EncryptBlock(new Uint8Array(16), rk);
+  const j0 = new Uint8Array(16);
+  j0.set(iv);
+  j0[15] = 1;
+  const s = ghash(h, aad, ciphertext);
+  const ej0 = aes256EncryptBlock(j0, rk);
+  let diff = 0;
+  for (let i = 0; i < 16; i++) diff |= (s[i] ^ ej0[i]) ^ tag[i];
+  if (diff !== 0) {
+    throw new Error("AES-GCM authentication tag mismatch");
+  }
+  return gcmCtrCrypt(rk, j0, ciphertext);
 }
 
 async function encryptPayload(
@@ -58,55 +416,47 @@ async function encryptPayload(
   keyStr: string,
   aadStr: string
 ): Promise<{ iv: string; tag: string; data: string }> {
+  const keyBytes = utf8Encode(keyStr);
+  const aadBytes = utf8Encode(aadStr);
+  const plainBytes = utf8Encode(payloadStr);
+  const iv = randomBytes12();
+
   if (typeof crypto !== "undefined" && crypto.subtle) {
-    const rawKey = await crypto.subtle.digest(
-      "SHA-256",
-      new TextEncoder().encode(keyStr)
-    );
-    const encKey = await crypto.subtle.importKey(
-      "raw",
-      rawKey,
-      { name: "AES-GCM" },
-      false,
-      ["encrypt"]
-    );
-    const iv = new Uint8Array(12);
-    crypto.getRandomValues(iv);
-    const enc = await crypto.subtle.encrypt(
-      {
-        name: "AES-GCM",
-        iv,
-        additionalData: new TextEncoder().encode(aadStr),
-        tagLength: 128,
-      },
-      encKey,
-      new TextEncoder().encode(payloadStr)
-    );
-    const encBytes = new Uint8Array(enc);
-    return {
-      iv: toBase64Url(iv),
-      tag: toBase64Url(encBytes.slice(-16)),
-      data: toBase64Url(encBytes.slice(0, -16)),
-    };
+    try {
+      const rawKey = await crypto.subtle.digest("SHA-256", keyBytes as any);
+      const encKey = await crypto.subtle.importKey(
+        "raw",
+        rawKey,
+        { name: "AES-GCM" },
+        false,
+        ["encrypt"]
+      );
+      const enc = await crypto.subtle.encrypt(
+        {
+          name: "AES-GCM",
+          iv: iv as any,
+          additionalData: aadBytes as any,
+          tagLength: 128,
+        },
+        encKey,
+        plainBytes as any
+      );
+      const encBytes = new Uint8Array(enc);
+      return {
+        iv: toBase64Url(iv),
+        tag: toBase64Url(encBytes.slice(-16)),
+        data: toBase64Url(encBytes.slice(0, -16)),
+      };
+    } catch {}
   }
-  try {
-    const nodeCrypto = require("crypto");
-    const key = nodeCrypto.createHash("sha256").update(keyStr).digest();
-    const iv = nodeCrypto.randomBytes(12);
-    const cipher = nodeCrypto.createCipheriv("aes-256-gcm", key, iv);
-    cipher.setAAD(Buffer.from(aadStr));
-    const data = Buffer.concat([
-      cipher.update(payloadStr, "utf8"),
-      cipher.final(),
-    ]);
-    const tag = cipher.getAuthTag();
-    return {
-      iv: toBase64Url(iv),
-      tag: toBase64Url(tag),
-      data: toBase64Url(data),
-    };
-  } catch {}
-  throw new Error("AES-GCM encryption not supported");
+
+  const rawKey = sha256BytesPure(keyBytes);
+  const { ciphertext, tag } = gcmEncryptPure(plainBytes, rawKey, iv, aadBytes);
+  return {
+    iv: toBase64Url(iv),
+    tag: toBase64Url(tag),
+    data: toBase64Url(ciphertext),
+  };
 }
 
 async function decryptToken(
@@ -114,57 +464,66 @@ async function decryptToken(
   keyStr: string,
   aadStr: string
 ): Promise<any> {
-  const parsedEnv = JSON.parse(
-    new TextDecoder().decode(fromBase64Url(xToken))
-  );
+  const parsedEnv = JSON.parse(utf8Decode(fromBase64Url(xToken)));
   const iv = fromBase64Url(parsedEnv.iv);
   const data = fromBase64Url(parsedEnv.data);
   const tag = fromBase64Url(parsedEnv.tag);
+  const keyBytes = utf8Encode(keyStr);
+  const aadBytes = utf8Encode(aadStr);
 
   if (typeof crypto !== "undefined" && crypto.subtle) {
-    const rawKey = await crypto.subtle.digest(
-      "SHA-256",
-      new TextEncoder().encode(keyStr)
-    );
-    const decKey = await crypto.subtle.importKey(
-      "raw",
-      rawKey,
-      { name: "AES-GCM" },
-      false,
-      ["decrypt"]
-    );
-    const combined = new Uint8Array(data.length + tag.length);
-    combined.set(data, 0);
-    combined.set(tag, data.length);
-    const dec = await crypto.subtle.decrypt(
-      {
-        name: "AES-GCM",
-        iv,
-        additionalData: new TextEncoder().encode(aadStr),
-        tagLength: 128,
-      },
-      decKey,
-      combined
-    );
-    return JSON.parse(new TextDecoder().decode(dec));
+    try {
+      const rawKey = await crypto.subtle.digest("SHA-256", keyBytes as any);
+      const decKey = await crypto.subtle.importKey(
+        "raw",
+        rawKey,
+        { name: "AES-GCM" },
+        false,
+        ["decrypt"]
+      );
+      const combined = new Uint8Array(data.length + tag.length);
+      combined.set(data, 0);
+      combined.set(tag, data.length);
+      const dec = await crypto.subtle.decrypt(
+        {
+          name: "AES-GCM",
+          iv: iv as any,
+          additionalData: aadBytes as any,
+          tagLength: 128,
+        },
+        decKey,
+        combined
+      );
+      return JSON.parse(utf8Decode(new Uint8Array(dec)));
+    } catch {}
   }
-  try {
-    const nodeCrypto = require("crypto");
-    const rawKey = nodeCrypto.createHash("sha256").update(keyStr).digest();
-    const decipher = nodeCrypto.createDecipheriv(
-      "aes-256-gcm",
-      rawKey,
-      Buffer.from(iv)
-    );
-    decipher.setAAD(Buffer.from(aadStr));
-    decipher.setAuthTag(Buffer.from(tag));
-    const dec = Buffer.concat([
-      decipher.update(Buffer.from(data)),
-      decipher.final(),
-    ]);
-    return JSON.parse(dec.toString("utf8"));
-  } catch {}
-  throw new Error("AES-GCM decryption not supported");
+
+  const rawKey = sha256BytesPure(keyBytes);
+  const dec = gcmDecryptPure(data, tag, rawKey, iv, aadBytes);
+  return JSON.parse(utf8Decode(dec));
+}
+
+// ============================================================================
+// Cookie & Stream Helpers
+// ============================================================================
+
+function splitSetCookieHeader(raw: string | string[] | undefined): string[] {
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw.map(String);
+  // Split comma-joined Set-Cookie headers without breaking expires=Day, DD Mon YYYY
+  return String(raw).split(/,(?=\s*[A-Za-z0-9_.-]+=)/);
+}
+
+function extractCookiesAndXsrf(headers: any): { cookieHeader: string; xsrf: string } {
+  const rawSetCookie = headers?.["set-cookie"] || headers?.["Set-Cookie"];
+  const list = splitSetCookieHeader(rawSetCookie);
+  const pairs = list
+    .map((c) => String(c).split(";")[0].trim())
+    .filter((p) => p.includes("="));
+  const cookieHeader = pairs.join("; ");
+  const xsrfMatch = cookieHeader.match(/XSRF-TOKEN=([^;]+)/);
+  const xsrf = xsrfMatch ? decodeURIComponent(xsrfMatch[1]) : "";
+  return { cookieHeader, xsrf };
 }
 
 async function executeDirectHandshake(
@@ -177,17 +536,24 @@ async function executeDirectHandshake(
   const origin = baseUrl;
   const sigRaw = `${time},Xkdi29,${origin},mn2,${time}`;
   const sig = await sha256Hex(sigRaw);
+  const ua =
+    providerContext.commonHeaders?.["User-Agent"] ||
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
   const csrfRes = await providerContext.axios.get("https://ct.hanime.tv/csrf-token", {
     headers: {
       ...providerContext.commonHeaders,
+      "User-Agent": ua,
       Referer: `${baseUrl}/`,
       Origin: origin,
     },
+    timeout: 15000,
     signal,
   });
   const csrf = csrfRes.data?.csrf_token;
   if (!csrf) throw new Error("Could not acquire csrf_token");
+
+  const { cookieHeader } = extractCookiesAndXsrf(csrfRes.headers);
 
   const payload = {
     timestamp_unix: time,
@@ -200,32 +566,37 @@ async function executeDirectHandshake(
     INSECURE_AAD
   );
   const token = toBase64Url(
-    new TextEncoder().encode(JSON.stringify({ v: 1, alg: "AES-256-GCM", ...env }))
+    utf8Encode(JSON.stringify({ v: 1, alg: "AES-256-GCM", ...env }))
   );
+
+  const hsHeaders: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "application/json",
+    "User-Agent": ua,
+    Origin: origin,
+    Referer: `${baseUrl}/videos/hentai/${slug}`,
+    "x-signature-version": "web2",
+    "x-signature": sig,
+    "x-time": String(time),
+    "x-csrf-token": csrf,
+  };
+  if (cookieHeader) {
+    hsHeaders["Cookie"] = cookieHeader;
+  }
 
   const hsRes = await providerContext.axios.post(
     "https://auth.hanime.tv/api/v11/handshake",
     { token, csrf_token: csrf },
     {
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        "User-Agent":
-          providerContext.commonHeaders?.["User-Agent"] ||
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        Origin: origin,
-        Referer: `${baseUrl}/videos/hentai/${slug}`,
-        "x-signature-version": "web2",
-        "x-signature": sig,
-        "x-time": String(time),
-        "x-csrf-token": csrf,
-      },
+      headers: hsHeaders,
+      timeout: 15000,
       signal,
     }
   );
 
   const xToken =
     hsRes.headers?.["x-token"] ||
+    hsRes.headers?.["X-Token"] ||
     (typeof hsRes.headers?.get === "function" ? hsRes.headers.get("x-token") : undefined);
 
   if (!xToken) {
@@ -243,7 +614,7 @@ async function executeDirectHandshake(
     streams.push({
       server: `Hanime CDN (${qLabel})`,
       link: hlsUrl,
-      type: "m3u8",
+      type: hlsUrl.includes(".mp4") ? "mp4" : "m3u8",
       quality: qLabel,
       headers: {
         Referer: `${baseUrl}/`,
@@ -266,22 +637,6 @@ function parseSlugForQuery(slug: string): { baseSlug: string; query: string; epN
   return { baseSlug, query, epNum };
 }
 
-function extractCookiesAndXsrf(headers: any): { cookieHeader: string; xsrf: string } {
-  const rawSetCookie = headers?.["set-cookie"] || headers?.["Set-Cookie"];
-  const list: string[] = Array.isArray(rawSetCookie)
-    ? rawSetCookie
-    : typeof rawSetCookie === "string"
-    ? [rawSetCookie]
-    : [];
-  const pairs = list
-    .map((c) => String(c).split(";")[0].trim())
-    .filter(Boolean);
-  const cookieHeader = pairs.join("; ");
-  const xsrfMatch = cookieHeader.match(/XSRF-TOKEN=([^;]+)/);
-  const xsrf = xsrfMatch ? decodeURIComponent(xsrfMatch[1]) : "";
-  return { cookieHeader, xsrf };
-}
-
 async function resolveHstreamEpisodePage(
   pageUrl: string,
   providerContext: ProviderContext,
@@ -293,9 +648,11 @@ async function resolveHstreamEpisodePage(
 
   const pageRes = await providerContext.axios.get(pageUrl, {
     headers: {
+      ...providerContext.commonHeaders,
       "User-Agent": ua,
       Referer: `${HSTREAM_BASE}/`,
     },
+    timeout: 15000,
     signal,
     validateStatus: (s: number) => s < 500,
   });
@@ -308,22 +665,30 @@ async function resolveHstreamEpisodePage(
   const episodeId = $("#e_id").attr("value") || "";
   if (!episodeId) return [];
 
-  const { cookieHeader, xsrf } = extractCookiesAndXsrf(pageRes.headers);
+  const { cookieHeader, xsrf: cookieXsrf } = extractCookiesAndXsrf(pageRes.headers);
+  const metaCsrf = $("meta[name='csrf-token']").attr("content") || "";
+  const xsrf = cookieXsrf || metaCsrf;
   if (!xsrf) return [];
+
+  const apiHeaders: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "application/json",
+    "X-XSRF-TOKEN": xsrf,
+    "X-CSRF-TOKEN": metaCsrf || xsrf,
+    Referer: pageUrl,
+    Origin: HSTREAM_BASE,
+    "User-Agent": ua,
+  };
+  if (cookieHeader) {
+    apiHeaders["Cookie"] = cookieHeader;
+  }
 
   const apiRes = await providerContext.axios.post(
     `${HSTREAM_BASE}/player/api`,
     { episode_id: String(episodeId) },
     {
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        "X-XSRF-TOKEN": xsrf,
-        Cookie: cookieHeader,
-        Referer: pageUrl,
-        Origin: HSTREAM_BASE,
-        "User-Agent": ua,
-      },
+      headers: apiHeaders,
+      timeout: 15000,
       signal,
     }
   );
@@ -341,7 +706,7 @@ async function resolveHstreamEpisodePage(
     {
       title: "English",
       language: "en",
-      type: "text/x-ssa",
+      type: "text/x-ssa" as any,
       uri: `${domain}/${streamUrl}/eng.ass`,
     },
   ];
@@ -400,12 +765,17 @@ async function fetchFromHstream(
   const { baseSlug, query, epNum } = parseSlugForQuery(slug);
   if (!baseSlug) return [];
 
-  // 1. Try direct candidate URL first (e.g. overflow-season-1 -> overflow-1)
-  const directCandidate = `${HSTREAM_BASE}/hentai/${baseSlug}-${epNum}`;
-  try {
-    const direct = await resolveHstreamEpisodePage(directCandidate, providerContext, signal);
-    if (direct.length > 0) return direct;
-  } catch {}
+  // 1. Try direct candidate URLs first
+  const candidates = [`${HSTREAM_BASE}/hentai/${baseSlug}-${epNum}`];
+  if (slug !== `${baseSlug}-${epNum}`) {
+    candidates.push(`${HSTREAM_BASE}/hentai/${slug}`);
+  }
+  for (const cand of candidates) {
+    try {
+      const direct = await resolveHstreamEpisodePage(cand, providerContext, signal);
+      if (direct.length > 0) return direct;
+    } catch {}
+  }
 
   // 2. Search hstream.moe
   const ua =
@@ -421,6 +791,7 @@ async function fetchFromHstream(
       const searchUrl = `${HSTREAM_BASE}/search?search=${encodeURIComponent(q)}`;
       const res = await providerContext.axios.get(searchUrl, {
         headers: { "User-Agent": ua, Referer: `${HSTREAM_BASE}/` },
+        timeout: 15000,
         signal,
       });
       const $ = providerContext.cheerio.load(res.data);
@@ -435,7 +806,6 @@ async function fetchFromHstream(
 
       if (links.length === 0) continue;
 
-      // Prefer exact episode number match, then best word overlap
       const targetEpSuffix = `-${epNum}`;
       const scored = links.map((href) => {
         let score = 0;
@@ -518,10 +888,22 @@ export const getStream = async function ({
       ];
     }
 
+    // If link is already an hstream.moe page, resolve it directly first
+    if (link.includes("hstream.moe/hentai/")) {
+      try {
+        const directHstream = await resolveHstreamEpisodePage(link, providerContext, signal);
+        if (directHstream.length > 0) {
+          return sortStreams(directHstream, isDownload, preferredQuality);
+        }
+      } catch (e: any) {
+        if (e.name === "CanceledError" || e.name === "AbortError") throw e;
+      }
+    }
+
     const slug = extractSlug(link);
     if (!slug) return [];
 
-    // Attempt 1: Direct programmatic hanime.tv handshake
+    // Attempt 1: Direct programmatic hanime.tv handshake (pure-JS crypto + cookie forwarding)
     try {
       const directStreams = await executeDirectHandshake(
         baseUrl,
@@ -533,6 +915,7 @@ export const getStream = async function ({
         return sortStreams(directStreams, isDownload, preferredQuality);
       }
     } catch (directErr: any) {
+      if (directErr.name === "CanceledError" || directErr.name === "AbortError") throw directErr;
       console.warn(
         "[hanime] Direct handshake failed, trying hstream fallback:",
         directErr.message || directErr
@@ -550,7 +933,7 @@ export const getStream = async function ({
       console.warn("[hanime] HStream fallback failed:", hsErr.message || hsErr);
     }
 
-    // Attempt 3: WebView fallback (waits for Cloudflare clearance & hooks player network/video)
+    // Attempt 3: WebView fallback (waits for Cloudflare clearance & hooks fetch/XHR/video)
     if (providerContext.openWebView) {
       const watchUrl = link.startsWith("http")
         ? link
@@ -568,33 +951,53 @@ export const getStream = async function ({
               window.ReactNativeWebView.postMessage(JSON.stringify({ __waf: true, data: list }));
             }
           }
+          function matchStreamUrl(url) {
+            if (!url || typeof url !== "string") return null;
+            if (url.indexOf(".m3u8") !== -1) return "m3u8";
+            if (url.indexOf(".mpd") !== -1) return "mpd";
+            if (url.indexOf(".mp4") !== -1 && url.indexOf("http") === 0) return "mp4";
+            return null;
+          }
 
           var origFetch = window.fetch;
-          window.fetch = async function() {
-            var res = await origFetch.apply(this, arguments);
+          if (origFetch) {
+            window.fetch = async function() {
+              var url = "";
+              try { url = String(arguments[0] && arguments[0].url ? arguments[0].url : arguments[0]); } catch (e) {}
+              var t = matchStreamUrl(url);
+              if (t) {
+                postStreams([{ server: "Hanime WebView", link: url, type: t, headers: { "Referer": "${baseUrl}/", "Origin": "${baseUrl}" } }]);
+              }
+              return origFetch.apply(this, arguments);
+            };
+          }
+
+          var origOpen = XMLHttpRequest.prototype.open;
+          XMLHttpRequest.prototype.open = function(method, url) {
             try {
-              var url = String(arguments[0] && arguments[0].url ? arguments[0].url : arguments[0]);
-              if (url.indexOf(".m3u8") !== -1) {
-                postStreams([{ server: "Hanime WebView", link: url, type: "m3u8", headers: { "Referer": "${baseUrl}/", "Origin": "${baseUrl}" } }]);
+              var t = matchStreamUrl(String(url));
+              if (t) {
+                postStreams([{ server: "Hanime WebView", link: String(url), type: t, headers: { "Referer": "${baseUrl}/", "Origin": "${baseUrl}" } }]);
               }
             } catch (e) {}
-            return res;
+            return origOpen.apply(this, arguments);
           };
 
           var timer = setInterval(function() {
             if (sent) { clearInterval(timer); return; }
             try {
               var v = document.querySelector("video");
-              if (v && v.src && v.src.indexOf("http") === 0) {
+              var src = v && (v.currentSrc || v.src || (v.querySelector("source") && v.querySelector("source").src));
+              if (src && src.indexOf("http") === 0) {
                 postStreams([{
                   server: "Hanime WebView",
-                  link: v.src,
-                  type: v.src.indexOf(".m3u8") !== -1 ? "m3u8" : "mp4",
+                  link: src,
+                  type: src.indexOf(".m3u8") !== -1 ? "m3u8" : (src.indexOf(".mpd") !== -1 ? "mpd" : "mp4"),
                   headers: { "Referer": "${baseUrl}/", "Origin": "${baseUrl}" }
                 }]);
               }
             } catch (e) {}
-          }, 1500);
+          }, 1200);
         })();
         true;
       `;

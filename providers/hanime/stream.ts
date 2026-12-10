@@ -897,7 +897,18 @@ function buildWebViewCaptureScript(refererOrigin: string, serverLabel: string): 
           if (t) {
             postStreams([{ server: "${serverLabel}", link: url, type: t, headers: { "Referer": "${refererOrigin}/", "Origin": "${refererOrigin}" } }]);
           }
-          return origFetch.apply(this, arguments);
+          var res = await origFetch.apply(this, arguments);
+          try {
+            if (!sent && url.indexOf("get-video-url") !== -1 && res && res.clone) {
+              res.clone().json().then(function(j) {
+                if (j && j.url && String(j.url).indexOf("http") === 0) {
+                  var jt = matchStreamUrl(j.url) || "mp4";
+                  postStreams([{ server: "${serverLabel}", link: j.url, type: jt, headers: { "Referer": "${refererOrigin}/", "Origin": "${refererOrigin}" } }]);
+                }
+              }).catch(function() {});
+            }
+          } catch (e) {}
+          return res;
         };
       }
 
@@ -915,18 +926,50 @@ function buildWebViewCaptureScript(refererOrigin: string, serverLabel: string): 
       var timer = setInterval(function() {
         if (sent) { clearInterval(timer); return; }
         try {
+          // 1. Check nhplayer globals directly (bypasses VAST pre-roll ad)
+          var directUrl =
+            (typeof window.videoReady === "string" && window.videoReady) ||
+            (window._pC && window._pC.result && window._pC.result.url) ||
+            "";
+          if (directUrl && directUrl.indexOf("http") === 0) {
+            postStreams([{
+              server: "${serverLabel}",
+              link: directUrl,
+              type: matchStreamUrl(directUrl) || "mp4",
+              headers: { "Referer": "${refererOrigin}/", "Origin": "${refererOrigin}" }
+            }]);
+            return;
+          }
+
+          // 2. Check JWPlayer playlist item
+          if (typeof window.jwplayer === "function") {
+            var jp = window.jwplayer("player");
+            var item = jp && typeof jp.getPlaylistItem === "function" ? jp.getPlaylistItem(0) : null;
+            var jfile = item && (item.file || (item.sources && item.sources[0] && item.sources[0].file));
+            if (jfile && jfile.indexOf("http") === 0) {
+              postStreams([{
+                server: "${serverLabel}",
+                link: jfile,
+                type: matchStreamUrl(jfile) || "mp4",
+                headers: { "Referer": "${refererOrigin}/", "Origin": "${refererOrigin}" }
+              }]);
+              return;
+            }
+          }
+
+          // 3. Fallback: <video> element src
           var v = document.querySelector("video");
           var src = v && (v.currentSrc || v.src || (v.querySelector("source") && v.querySelector("source").src));
-          if (src && src.indexOf("http") === 0) {
+          if (src && src.indexOf("http") === 0 && src.indexOf("adtng") === -1) {
             postStreams([{
               server: "${serverLabel}",
               link: src,
-              type: src.indexOf(".m3u8") !== -1 ? "m3u8" : (src.indexOf(".mpd") !== -1 ? "mpd" : "mp4"),
+              type: matchStreamUrl(src) || "mp4",
               headers: { "Referer": "${refererOrigin}/", "Origin": "${refererOrigin}" }
             }]);
           }
         } catch (e) {}
-      }, 600);
+      }, 400);
     })();
     true;
   `;

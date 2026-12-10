@@ -1,31 +1,23 @@
 import { Info, Link, ProviderContext } from "../types";
+import { extractSlug, getSearchDatabase, resolveBaseUrl } from "./hanimeApi";
 
-const DEFAULT_BASE_URL = "https://hanime.tv";
-
-async function resolveBaseUrl(providerContext: ProviderContext): Promise<string> {
-  try {
-    const override = await providerContext.kvStore?.get<string>("baseUrlOverride");
-    if (override && override.trim().length > 0) {
-      return override.trim().replace(/\/+$/, "");
-    }
-  } catch (e) {}
-  if (providerContext.getBaseUrl) {
-    try {
-      const url = await providerContext.getBaseUrl();
-      if (url) return url.replace(/\/+$/, "");
-    } catch (e) {}
-  }
-  return DEFAULT_BASE_URL;
+function stripHtml(html: string): string {
+  return html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
 }
 
-function extractSlug(link: string): string {
-  try {
-    const clean = link.split("?")[0].split("#")[0].replace(/\/+$/, "");
-    const parts = clean.split("/");
-    return parts[parts.length - 1] || "";
-  } catch {
-    return "";
-  }
+function getBaseSlugPrefix(slug: string): string {
+  return slug
+    .replace(/(?:-season-\d+|-episode-\d+|-\d+)$/i, "")
+    .trim();
+}
+
+function sortByEpisodeNumber<T extends { link: string; title: string }>(items: T[]): T[] {
+  return items.sort((a, b) => {
+    const numA = parseInt((a.link.match(/(\d+)$/) || [])[1] || "0", 10);
+    const numB = parseInt((b.link.match(/(\d+)$/) || [])[1] || "0", 10);
+    if (numA && numB && numA !== numB) return numA - numB;
+    return a.title.localeCompare(b.title);
+  });
 }
 
 export const getMeta = async function ({
@@ -42,6 +34,59 @@ export const getMeta = async function ({
       ? link
       : `${baseUrl}${link.startsWith("/") ? "" : "/"}${link}`;
 
+    // 1. Primary: lookup in search_hvs database (avoids Cloudflare 403 on hanime.tv HTML)
+    const db = await getSearchDatabase(providerContext.axios);
+    const current = db.find((item) => item.slug === slug);
+
+    if (current) {
+      const prefix = getBaseSlugPrefix(current.slug);
+      const siblings =
+        prefix.length >= 4
+          ? db.filter(
+              (item) =>
+                item.slug === prefix ||
+                item.slug.startsWith(`${prefix}-`)
+            )
+          : [current];
+
+      const franchiseLinks = sortByEpisodeNumber(
+        siblings.map((item) => ({
+          title: item.name,
+          link: `${baseUrl}/videos/hentai/${item.slug}`,
+          type: (siblings.length > 1 ? "series" : "movie") as "series" | "movie",
+        }))
+      );
+
+      const isSeries = franchiseLinks.length > 1;
+      const linkList: Link[] = [
+        isSeries
+          ? {
+              title: "Episodes / Franchise",
+              directLinks: franchiseLinks,
+            }
+          : {
+              title: "Full Video",
+              directLinks: [
+                {
+                  title: current.name || "Play Video",
+                  link: `${baseUrl}/videos/hentai/${current.slug}`,
+                  type: "movie",
+                },
+              ],
+            },
+      ];
+
+      return {
+        title: current.name || slug.replace(/-/g, " "),
+        synopsis: stripHtml(current.description || ""),
+        image: current.poster_url || current.cover_url || "",
+        imdbId: current.slug || "hanime",
+        type: isSeries ? "series" : "movie",
+        linkList,
+      };
+    }
+
+    // 2. Fallback: scrape HTML (e.g. if user configured an unblocked mirror)
     const res = await providerContext.axios.get(targetUrl, {
       headers: {
         ...providerContext.commonHeaders,
@@ -104,34 +149,23 @@ export const getMeta = async function ({
       });
     });
 
-    // Natural sort: e.g. Episode 1, 2, 3...
-    franchiseLinks.sort((a, b) => {
-      const numA = parseInt((a.link.match(/(\d+)$/) || [])[1] || "0", 10);
-      const numB = parseInt((b.link.match(/(\d+)$/) || [])[1] || "0", 10);
-      if (numA && numB) return numA - numB;
-      return a.title.localeCompare(b.title);
-    });
+    sortByEpisodeNumber(franchiseLinks);
 
     const isSeries = franchiseLinks.length > 1;
-    const linkList: Link[] = [];
-
-    if (isSeries) {
-      linkList.push({
-        title: "Episodes / Franchise",
-        directLinks: franchiseLinks,
-      });
-    } else {
-      linkList.push({
-        title: "Full Video",
-        directLinks: [
+    const linkList: Link[] = isSeries
+      ? [{ title: "Episodes / Franchise", directLinks: franchiseLinks }]
+      : [
           {
-            title: title || "Play Video",
-            link: targetUrl,
-            type: "movie",
+            title: "Full Video",
+            directLinks: [
+              {
+                title: title || "Play Video",
+                link: targetUrl,
+                type: "movie",
+              },
+            ],
           },
-        ],
-      });
-    }
+        ];
 
     return {
       title,

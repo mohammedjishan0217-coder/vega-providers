@@ -1,34 +1,9 @@
-import { ProviderContext, Stream } from "../types";
+import { ProviderContext, Stream, TextTracks } from "../types";
+import { extractSlug, resolveBaseUrl } from "./hanimeApi";
 
-const DEFAULT_BASE_URL = "https://hanime.tv";
 const INSECURE_SECRET = "htv-insecure-handshake-v1";
 const INSECURE_AAD = "htv-insecure-v1";
-
-async function resolveBaseUrl(providerContext: ProviderContext): Promise<string> {
-  try {
-    const override = await providerContext.kvStore?.get<string>("baseUrlOverride");
-    if (override && override.trim().length > 0) {
-      return override.trim().replace(/\/+$/, "");
-    }
-  } catch (e) {}
-  if (providerContext.getBaseUrl) {
-    try {
-      const url = await providerContext.getBaseUrl();
-      if (url) return url.replace(/\/+$/, "");
-    } catch (e) {}
-  }
-  return DEFAULT_BASE_URL;
-}
-
-function extractSlug(link: string): string {
-  try {
-    const clean = link.split("?")[0].split("#")[0].replace(/\/+$/, "");
-    const parts = clean.split("/");
-    return parts[parts.length - 1] || "";
-  } catch {
-    return "";
-  }
-}
+const HSTREAM_BASE = "https://hstream.moe";
 
 function toBase64Url(buf: ArrayBuffer | Uint8Array): string {
   let bin = "";
@@ -108,12 +83,10 @@ async function encryptPayload(
       new TextEncoder().encode(payloadStr)
     );
     const encBytes = new Uint8Array(enc);
-    const dataBytes = encBytes.slice(0, -16);
-    const tagBytes = encBytes.slice(-16);
     return {
       iv: toBase64Url(iv),
-      tag: toBase64Url(tagBytes),
-      data: toBase64Url(dataBytes),
+      tag: toBase64Url(encBytes.slice(-16)),
+      data: toBase64Url(encBytes.slice(0, -16)),
     };
   }
   try {
@@ -205,7 +178,6 @@ async function executeDirectHandshake(
   const sigRaw = `${time},Xkdi29,${origin},mn2,${time}`;
   const sig = await sha256Hex(sigRaw);
 
-  // 1. Fetch CSRF token
   const csrfRes = await providerContext.axios.get("https://ct.hanime.tv/csrf-token", {
     headers: {
       ...providerContext.commonHeaders,
@@ -217,7 +189,6 @@ async function executeDirectHandshake(
   const csrf = csrfRes.data?.csrf_token;
   if (!csrf) throw new Error("Could not acquire csrf_token");
 
-  // 2. Encrypt token payload
   const payload = {
     timestamp_unix: time,
     directive: "htv_player_handshake",
@@ -232,13 +203,9 @@ async function executeDirectHandshake(
     new TextEncoder().encode(JSON.stringify({ v: 1, alg: "AES-256-GCM", ...env }))
   );
 
-  // 3. Post handshake
   const hsRes = await providerContext.axios.post(
     "https://auth.hanime.tv/api/v11/handshake",
-    {
-      token,
-      csrf_token: csrf,
-    },
+    { token, csrf_token: csrf },
     {
       headers: {
         "Content-Type": "application/json",
@@ -265,7 +232,6 @@ async function executeDirectHandshake(
     throw new Error(`Handshake failed with status: ${hsRes.status}`);
   }
 
-  // 4. Decrypt sources
   const data = await decryptToken(xToken, INSECURE_SECRET, INSECURE_AAD);
   const sources = (data && data.sources) || [];
   const streams: Stream[] = [];
@@ -289,6 +255,229 @@ async function executeDirectHandshake(
   return streams;
 }
 
+function parseSlugForQuery(slug: string): { baseSlug: string; query: string; epNum: number } {
+  const epMatch = slug.match(/(?:-episode-|-ep-|-)(\d+)$/i);
+  const epNum = epMatch ? parseInt(epMatch[1], 10) : 1;
+  const baseSlug = slug
+    .replace(/(?:-episode-|-ep-|-)(\d+)$/i, "")
+    .replace(/(?:-season-\d+|-the-animation|-ova)$/i, "")
+    .trim();
+  const query = baseSlug.replace(/-/g, " ").trim();
+  return { baseSlug, query, epNum };
+}
+
+function extractCookiesAndXsrf(headers: any): { cookieHeader: string; xsrf: string } {
+  const rawSetCookie = headers?.["set-cookie"] || headers?.["Set-Cookie"];
+  const list: string[] = Array.isArray(rawSetCookie)
+    ? rawSetCookie
+    : typeof rawSetCookie === "string"
+    ? [rawSetCookie]
+    : [];
+  const pairs = list
+    .map((c) => String(c).split(";")[0].trim())
+    .filter(Boolean);
+  const cookieHeader = pairs.join("; ");
+  const xsrfMatch = cookieHeader.match(/XSRF-TOKEN=([^;]+)/);
+  const xsrf = xsrfMatch ? decodeURIComponent(xsrfMatch[1]) : "";
+  return { cookieHeader, xsrf };
+}
+
+async function resolveHstreamEpisodePage(
+  pageUrl: string,
+  providerContext: ProviderContext,
+  signal?: AbortSignal
+): Promise<Stream[]> {
+  const ua =
+    providerContext.commonHeaders?.["User-Agent"] ||
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+  const pageRes = await providerContext.axios.get(pageUrl, {
+    headers: {
+      "User-Agent": ua,
+      Referer: `${HSTREAM_BASE}/`,
+    },
+    signal,
+    validateStatus: (s: number) => s < 500,
+  });
+
+  if (pageRes.status !== 200 || typeof pageRes.data !== "string") {
+    return [];
+  }
+
+  const $ = providerContext.cheerio.load(pageRes.data);
+  const episodeId = $("#e_id").attr("value") || "";
+  if (!episodeId) return [];
+
+  const { cookieHeader, xsrf } = extractCookiesAndXsrf(pageRes.headers);
+  if (!xsrf) return [];
+
+  const apiRes = await providerContext.axios.post(
+    `${HSTREAM_BASE}/player/api`,
+    { episode_id: String(episodeId) },
+    {
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "X-XSRF-TOKEN": xsrf,
+        Cookie: cookieHeader,
+        Referer: pageUrl,
+        Origin: HSTREAM_BASE,
+        "User-Agent": ua,
+      },
+      signal,
+    }
+  );
+
+  const data = apiRes?.data;
+  const streamUrl = data?.stream_url;
+  const domains: string[] = [
+    ...(Array.isArray(data?.stream_domains) ? data.stream_domains : []),
+    ...(Array.isArray(data?.asia_stream_domains) ? data.asia_stream_domains : []),
+  ];
+  if (!streamUrl || domains.length === 0) return [];
+
+  const domain = domains[0].replace(/\/+$/, "");
+  const subtitles: TextTracks = [
+    {
+      title: "English",
+      language: "en",
+      type: "text/x-ssa",
+      uri: `${domain}/${streamUrl}/eng.ass`,
+    },
+  ];
+  const headers = {
+    Referer: `${HSTREAM_BASE}/`,
+    Origin: HSTREAM_BASE,
+  };
+
+  const streams: Stream[] = [
+    {
+      server: "HStream MP4 (720p)",
+      link: `${domain}/${streamUrl}/x264.720p.mp4`,
+      type: "mp4",
+      quality: "720p",
+      headers,
+      subtitles,
+    },
+    {
+      server: "HStream DASH (1080p)",
+      link: `${domain}/${streamUrl}/1080/manifest.mpd`,
+      type: "mpd",
+      quality: "1080p",
+      headers,
+      subtitles,
+    },
+    {
+      server: "HStream DASH (720p)",
+      link: `${domain}/${streamUrl}/720/manifest.mpd`,
+      type: "mpd",
+      quality: "720p",
+      headers,
+      subtitles,
+    },
+  ];
+
+  if (domains.length > 1) {
+    const mirror = domains[1].replace(/\/+$/, "");
+    streams.push({
+      server: "HStream Mirror MP4 (720p)",
+      link: `${mirror}/${streamUrl}/x264.720p.mp4`,
+      type: "mp4",
+      quality: "720p",
+      headers,
+      subtitles,
+    });
+  }
+
+  return streams;
+}
+
+async function fetchFromHstream(
+  slug: string,
+  providerContext: ProviderContext,
+  signal?: AbortSignal
+): Promise<Stream[]> {
+  const { baseSlug, query, epNum } = parseSlugForQuery(slug);
+  if (!baseSlug) return [];
+
+  // 1. Try direct candidate URL first (e.g. overflow-season-1 -> overflow-1)
+  const directCandidate = `${HSTREAM_BASE}/hentai/${baseSlug}-${epNum}`;
+  try {
+    const direct = await resolveHstreamEpisodePage(directCandidate, providerContext, signal);
+    if (direct.length > 0) return direct;
+  } catch {}
+
+  // 2. Search hstream.moe
+  const ua =
+    providerContext.commonHeaders?.["User-Agent"] ||
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+  const words = query.split(/\s+/).filter(Boolean);
+  const searchQueries = [query];
+  if (words.length > 2) searchQueries.push(words.slice(0, 2).join(" "));
+
+  for (const q of searchQueries) {
+    try {
+      const searchUrl = `${HSTREAM_BASE}/search?search=${encodeURIComponent(q)}`;
+      const res = await providerContext.axios.get(searchUrl, {
+        headers: { "User-Agent": ua, Referer: `${HSTREAM_BASE}/` },
+        signal,
+      });
+      const $ = providerContext.cheerio.load(res.data);
+      const links: string[] = [];
+      $("a[href*='/hentai/']").each((_: number, el: any) => {
+        const href = $(el).attr("href") || "";
+        if (/\/hentai\/[a-z0-9-]+-\d+$/i.test(href)) {
+          const full = href.startsWith("http") ? href : `${HSTREAM_BASE}${href}`;
+          if (!links.includes(full)) links.push(full);
+        }
+      });
+
+      if (links.length === 0) continue;
+
+      // Prefer exact episode number match, then best word overlap
+      const targetEpSuffix = `-${epNum}`;
+      const scored = links.map((href) => {
+        let score = 0;
+        if (href.endsWith(targetEpSuffix)) score += 100;
+        const lower = href.toLowerCase();
+        for (const w of words) {
+          if (w.length >= 3 && lower.includes(w)) score += 10;
+        }
+        return { href, score };
+      });
+      scored.sort((a, b) => b.score - a.score);
+
+      const streams = await resolveHstreamEpisodePage(
+        scored[0].href,
+        providerContext,
+        signal
+      );
+      if (streams.length > 0) return streams;
+    } catch (e: any) {
+      if (e.name === "CanceledError" || e.name === "AbortError") throw e;
+    }
+  }
+
+  return [];
+}
+
+function sortStreams(streams: Stream[], isDownload?: boolean, preferredQuality?: string): Stream[] {
+  const prefQ = parseInt(String(preferredQuality || "1080").replace(/[^0-9]/g, ""), 10) || 1080;
+  return [...streams].sort((a, b) => {
+    if (isDownload) {
+      const aMp4 = a.type === "mp4" ? 1 : 0;
+      const bMp4 = b.type === "mp4" ? 1 : 0;
+      if (aMp4 !== bMp4) return bMp4 - aMp4;
+    }
+    const qA = parseInt(String(a.quality || "0").replace(/[^0-9]/g, ""), 10) || 0;
+    const qB = parseInt(String(b.quality || "0").replace(/[^0-9]/g, ""), 10) || 0;
+    if (qA === prefQ && qB !== prefQ) return -1;
+    if (qB === prefQ && qA !== prefQ) return 1;
+    return qB - qA;
+  });
+}
+
 export const getStream = async function ({
   link,
   type,
@@ -302,11 +491,14 @@ export const getStream = async function ({
   providerContext: ProviderContext;
   isDownload?: boolean;
 }): Promise<Stream[]> {
-  const streams: Stream[] = [];
   try {
     const baseUrl = await resolveBaseUrl(providerContext);
+    let preferredQuality = "1080p";
+    try {
+      const pref = await providerContext.kvStore?.get<string>("preferredQuality");
+      if (pref) preferredQuality = pref;
+    } catch {}
 
-    // Direct stream link passed directly
     if (/\.(m3u8|mpd|mp4|mkv)(\?.*)?$/i.test(link)) {
       const streamType = link.includes(".m3u8")
         ? "m3u8"
@@ -329,7 +521,7 @@ export const getStream = async function ({
     const slug = extractSlug(link);
     if (!slug) return [];
 
-    // Attempt 1: Direct programmatic handshake (fast, no popups, no timeouts)
+    // Attempt 1: Direct programmatic hanime.tv handshake
     try {
       const directStreams = await executeDirectHandshake(
         baseUrl,
@@ -338,130 +530,78 @@ export const getStream = async function ({
         signal
       );
       if (directStreams && directStreams.length > 0) {
-        if (isDownload) {
-          directStreams.sort((a, b) => {
-            const qA = parseInt(String(a.quality || "0").replace(/[^0-9]/g, ""), 10) || 0;
-            const qB = parseInt(String(b.quality || "0").replace(/[^0-9]/g, ""), 10) || 0;
-            return qB - qA;
-          });
-        }
-        return directStreams;
+        return sortStreams(directStreams, isDownload, preferredQuality);
       }
     } catch (directErr: any) {
-      console.warn("[hanime] Direct handshake attempt failed, falling back to webview if available:", directErr.message || directErr);
+      console.warn(
+        "[hanime] Direct handshake failed, trying hstream fallback:",
+        directErr.message || directErr
+      );
     }
 
-    // Attempt 2: Fallback to openWebView only if direct attempt failed and webview is available
+    // Attempt 2: Direct HStream resolution (no Cloudflare, fast MP4 + DASH + subtitles)
+    try {
+      const hstreamStreams = await fetchFromHstream(slug, providerContext, signal);
+      if (hstreamStreams && hstreamStreams.length > 0) {
+        return sortStreams(hstreamStreams, isDownload, preferredQuality);
+      }
+    } catch (hsErr: any) {
+      if (hsErr.name === "CanceledError" || hsErr.name === "AbortError") throw hsErr;
+      console.warn("[hanime] HStream fallback failed:", hsErr.message || hsErr);
+    }
+
+    // Attempt 3: WebView fallback (waits for Cloudflare clearance & hooks player network/video)
     if (providerContext.openWebView) {
       const watchUrl = link.startsWith("http")
         ? link
         : `${baseUrl}/videos/hentai/${slug}`;
 
       const injectedCode = `
-        (async function() {
-          try {
-            var time = Math.floor(Date.now() / 1000);
-            var origin = "${baseUrl}";
-            var sigRaw = time + ",Xkdi29," + origin + ",mn2," + time;
-            var sigBuf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(sigRaw));
-            var sig = Array.from(new Uint8Array(sigBuf)).map(function(b) { return b.toString(16).padStart(2, "0"); }).join("");
-
-            var csrfRes = await fetch("https://ct.hanime.tv/csrf-token");
-            var csrfJson = await csrfRes.json();
-            var csrf = csrfJson.csrf_token;
-
-            var s = "${INSECURE_SECRET}";
-            var c = "${INSECURE_AAD}";
-
-            function u(buf) {
-              var bin = "";
-              var bytes = new Uint8Array(buf);
-              for (var i = 0; i < bytes.byteLength; i++) bin += String.fromCharCode(bytes[i]);
-              return btoa(bin).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/g, "");
+        (function() {
+          if (window.__htvHooked) return true;
+          window.__htvHooked = true;
+          var sent = false;
+          function postStreams(list) {
+            if (sent || !list || !list.length) return;
+            sent = true;
+            if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
+              window.ReactNativeWebView.postMessage(JSON.stringify({ __waf: true, data: list }));
             }
+          }
 
-            function b64d(str) {
-              var p = str.replace(/-/g, "+").replace(/_/g, "/");
-              while (p.length % 4) p += "=";
-              var b = atob(p);
-              var arr = new Uint8Array(b.length);
-              for (var i = 0; i < b.length; i++) arr[i] = b.charCodeAt(i);
-              return arr;
-            }
-
-            var rawKey = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
-            var encKey = await crypto.subtle.importKey("raw", rawKey, { name: "AES-GCM" }, false, ["encrypt"]);
-            var iv = crypto.getRandomValues(new Uint8Array(12));
-            var payload = JSON.stringify({ timestamp_unix: time, directive: "htv_player_handshake", slug: "${slug}" });
-            var enc = await crypto.subtle.encrypt(
-              { name: "AES-GCM", iv: iv, additionalData: new TextEncoder().encode(c), tagLength: 128 },
-              encKey,
-              new TextEncoder().encode(payload)
-            );
-            var encBytes = new Uint8Array(enc);
-            var env = { v: 1, alg: "AES-256-GCM", iv: u(iv), tag: u(encBytes.slice(-16)), data: u(encBytes.slice(0, -16)) };
-            var token = u(new TextEncoder().encode(JSON.stringify(env)));
-
-            var hsRes = await fetch("https://auth.hanime.tv/api/v11/handshake", {
-              method: "POST",
-              headers: {
-                "content-type": "application/json",
-                "accept": "application/json",
-                "x-signature-version": "web2",
-                "x-signature": sig,
-                "x-time": String(time),
-                "x-csrf-token": csrf
-              },
-              body: JSON.stringify({ token: token, csrf_token: csrf })
-            });
-
-            var xToken = hsRes.headers.get("x-token");
-            if (xToken) {
-              var decKey = await crypto.subtle.importKey("raw", rawKey, { name: "AES-GCM" }, false, ["decrypt"]);
-              var parsedEnv = JSON.parse(new TextDecoder().decode(b64d(xToken)));
-              var dIv = b64d(parsedEnv.iv);
-              var dData = b64d(parsedEnv.data);
-              var dTag = b64d(parsedEnv.tag);
-              var combined = new Uint8Array(dData.length + dTag.length);
-              combined.set(dData, 0);
-              combined.set(dTag, dData.length);
-              var dec = await crypto.subtle.decrypt(
-                { name: "AES-GCM", iv: dIv, additionalData: new TextEncoder().encode(c), tagLength: 128 },
-                decKey,
-                combined
-              );
-              var data = JSON.parse(new TextDecoder().decode(dec));
-              var sources = (data && data.sources) || [];
-              var extracted = [];
-              for (var i = 0; i < sources.length; i++) {
-                var item = sources[i];
-                if (item && item.src && item.src.length > 0) {
-                  var hlsUrl = item.src.startsWith("http") ? item.src : "${baseUrl}" + item.src;
-                  var qLabel = item.label || (item.height ? item.height + "p" : "720p");
-                  extracted.push({
-                    server: "Hanime CDN (" + qLabel + ")",
-                    link: hlsUrl,
-                    type: "m3u8",
-                    quality: qLabel,
-                    headers: {
-                      "Referer": "${baseUrl}/",
-                      "Origin": "${baseUrl}"
-                    }
-                  });
-                }
+          var origFetch = window.fetch;
+          window.fetch = async function() {
+            var res = await origFetch.apply(this, arguments);
+            try {
+              var url = String(arguments[0] && arguments[0].url ? arguments[0].url : arguments[0]);
+              if (url.indexOf(".m3u8") !== -1) {
+                postStreams([{ server: "Hanime WebView", link: url, type: "m3u8", headers: { "Referer": "${baseUrl}/", "Origin": "${baseUrl}" } }]);
               }
-              if (extracted.length > 0 && window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
-                window.ReactNativeWebView.postMessage(JSON.stringify({ __waf: true, data: extracted }));
+            } catch (e) {}
+            return res;
+          };
+
+          var timer = setInterval(function() {
+            if (sent) { clearInterval(timer); return; }
+            try {
+              var v = document.querySelector("video");
+              if (v && v.src && v.src.indexOf("http") === 0) {
+                postStreams([{
+                  server: "Hanime WebView",
+                  link: v.src,
+                  type: v.src.indexOf(".m3u8") !== -1 ? "m3u8" : "mp4",
+                  headers: { "Referer": "${baseUrl}/", "Origin": "${baseUrl}" }
+                }]);
               }
-            }
-          } catch(e) {}
+            } catch (e) {}
+          }, 1500);
         })();
         true;
       `;
 
       const result = await providerContext.openWebView(watchUrl, {
         title: "Loading Hanime Stream...",
-        timeoutMs: 30000,
+        timeoutMs: 45000,
         injectedJavaScript: injectedCode,
       });
 
@@ -473,23 +613,14 @@ export const getStream = async function ({
       }
 
       if (Array.isArray(data) && data.length > 0) {
-        for (const s of data) {
-          if (s && s.link) {
-            streams.push(s);
-          }
+        const valid = data.filter((s) => s && s.link);
+        if (valid.length > 0) {
+          return sortStreams(valid, isDownload, preferredQuality);
         }
       }
     }
 
-    if (isDownload && streams.length > 0) {
-      streams.sort((a, b) => {
-        const qA = parseInt(String(a.quality || "0").replace(/[^0-9]/g, ""), 10) || 0;
-        const qB = parseInt(String(b.quality || "0").replace(/[^0-9]/g, ""), 10) || 0;
-        return qB - qA;
-      });
-    }
-
-    return streams;
+    return [];
   } catch (err: any) {
     console.error("[hanime] getStream fatal error:", err.message || err);
     return [];

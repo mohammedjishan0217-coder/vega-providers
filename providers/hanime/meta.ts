@@ -84,7 +84,7 @@ export const getMeta = async function ({
                   title: "Episodes",
                   directLinks: list.map((v) => ({
                     title: v.ep ? `Episode ${v.ep}` : v.title,
-                    link: v.embedUrl || `${HENTAITV_BASE}/watch/${v.slug}`,
+                    link: `${HENTAITV_BASE}/watch/${v.slug}`,
                     type: "series" as const,
                   })),
                 }
@@ -93,9 +93,7 @@ export const getMeta = async function ({
                   directLinks: [
                     {
                       title: currentHtv.title || "Play Video",
-                      link:
-                        currentHtv.embedUrl ||
-                        `${HENTAITV_BASE}/watch/${currentHtv.slug}`,
+                      link: `${HENTAITV_BASE}/watch/${currentHtv.slug}`,
                       type: "movie" as const,
                     },
                   ],

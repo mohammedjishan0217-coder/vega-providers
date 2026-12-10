@@ -1056,6 +1056,199 @@ async function resolveNhplayerEmbed(
   return [];
 }
 
+const HENTAIMAMA_BASE = "https://hentaimama.io";
+
+async function resolveHentaimamaEpisodePage(
+  epUrl: string,
+  providerContext: ProviderContext,
+  signal?: AbortSignal
+): Promise<Stream[]> {
+  const ua =
+    providerContext.commonHeaders?.["User-Agent"] ||
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+  const epRes = await providerContext.axios.get(epUrl, {
+    headers: {
+      ...providerContext.commonHeaders,
+      "User-Agent": ua,
+      Referer: `${HENTAIMAMA_BASE}/`,
+    },
+    timeout: 8000,
+    signal,
+  });
+  if (typeof epRes?.data !== "string") return [];
+
+  const html = epRes.data;
+  const postMatch =
+    html.match(/action:\s*['"]get_player_contents['"]\s*,\s*a:\s*['"](\d+)['"]/i) ||
+    html.match(/shortlink['"]?\s+href=['"][^'"]*\?p=(\d+)['"]/i) ||
+    html.match(/"wc_post_id":"(\d+)"/);
+  const postId = postMatch?.[1];
+  if (!postId) return [];
+
+  const streams: Stream[] = [];
+  const seenUrls = new Set<string>();
+
+  for (const idx of [1, 2, 3]) {
+    try {
+      const ajaxRes = await providerContext.axios.post(
+        `${HENTAIMAMA_BASE}/wp-admin/admin-ajax.php`,
+        `action=get_player_contents&a=${encodeURIComponent(postId)}&i=${idx}`,
+        {
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "User-Agent": ua,
+            Referer: epUrl,
+            Origin: HENTAIMAMA_BASE,
+          },
+          timeout: 8000,
+          signal,
+        }
+      );
+
+      let arr = ajaxRes?.data;
+      if (typeof arr === "string") {
+        try {
+          arr = JSON.parse(arr);
+        } catch {}
+      }
+      const iframeHtml = Array.isArray(arr) ? arr[idx - 1] || arr[0] : "";
+      if (typeof iframeHtml !== "string" || !iframeHtml) continue;
+
+      const srcMatch = iframeHtml.match(/src=["']([^"']+)["']/i);
+      if (!srcMatch?.[1]) continue;
+      const embedUrl = srcMatch[1].replace(/&#038;|&amp;/g, "&");
+
+      const embedRes = await providerContext.axios.get(embedUrl, {
+        headers: {
+          "User-Agent": ua,
+          Referer: epUrl,
+        },
+        timeout: 8000,
+        signal,
+      });
+      if (typeof embedRes?.data !== "string") continue;
+
+      const videoMatches =
+        embedRes.data.match(/https?:\\?\/\\?\/[^"'\s<>]+\.(?:mp4|m3u8)(?:\?[^"'\s<>]*)?/gi) ||
+        [];
+      for (const raw of videoMatches) {
+        const cleanUrl = raw.replace(/\\\//g, "/");
+        if (seenUrls.has(cleanUrl)) continue;
+        seenUrls.add(cleanUrl);
+        streams.push({
+          server: `Hentaimama Server ${idx}`,
+          link: cleanUrl,
+          type: cleanUrl.includes(".m3u8") ? "m3u8" : "mp4",
+          quality: "720p",
+          headers: {
+            Referer: `${HENTAIMAMA_BASE}/`,
+            Origin: HENTAIMAMA_BASE,
+          },
+        });
+      }
+      if (streams.length > 0 && idx >= 2) break;
+    } catch (e: any) {
+      if (e.name === "CanceledError" || e.name === "AbortError") throw e;
+    }
+  }
+
+  return streams;
+}
+
+async function fetchFromHentaimama(
+  slug: string,
+  providerContext: ProviderContext,
+  signal?: AbortSignal
+): Promise<Stream[]> {
+  const { query, epNum } = parseSlugForQuery(slug);
+  const words = (query || slug.replace(/-/g, " ")).split(/\s+/).filter(Boolean);
+  if (words.length === 0) return [];
+
+  const ua =
+    providerContext.commonHeaders?.["User-Agent"] ||
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+  const queries = [words.join(" ")];
+  if (words.length > 2) queries.push(words.slice(0, 2).join(" "));
+  if (words.length > 1) queries.push(words[0]);
+
+  for (const q of queries) {
+    try {
+      const searchRes = await providerContext.axios.get(
+        `${HENTAIMAMA_BASE}/?s=${encodeURIComponent(q)}`,
+        {
+          headers: {
+            ...providerContext.commonHeaders,
+            "User-Agent": ua,
+            Referer: `${HENTAIMAMA_BASE}/`,
+          },
+          timeout: 8000,
+          signal,
+        }
+      );
+      if (typeof searchRes?.data !== "string") continue;
+
+      const $ = providerContext.cheerio.load(searchRes.data);
+      const showLinks: string[] = [];
+      $("a[href*='/tvshows/']").each((_: number, el: any) => {
+        const href = $(el).attr("href") || "";
+        if (href.includes("/tvshows/") && !showLinks.includes(href)) {
+          showLinks.push(href);
+        }
+      });
+      if (showLinks.length === 0) continue;
+
+      const scoredShows = showLinks.map((href) => {
+        const lower = href.toLowerCase();
+        let score = 0;
+        for (const w of words) {
+          if (w.length >= 2 && lower.includes(w.toLowerCase())) score += 10;
+        }
+        return { href, score };
+      });
+      scoredShows.sort((a, b) => b.score - a.score);
+
+      const showRes = await providerContext.axios.get(scoredShows[0].href, {
+        headers: {
+          ...providerContext.commonHeaders,
+          "User-Agent": ua,
+          Referer: `${HENTAIMAMA_BASE}/`,
+        },
+        timeout: 8000,
+        signal,
+      });
+      if (typeof showRes?.data !== "string") continue;
+
+      const $show = providerContext.cheerio.load(showRes.data);
+      const epLinks: string[] = [];
+      $show("a[href*='/episodes/']").each((_: number, el: any) => {
+        const href = $show(el).attr("href") || "";
+        if (href.includes("/episodes/") && !epLinks.includes(href)) {
+          epLinks.push(href);
+        }
+      });
+      if (epLinks.length === 0) continue;
+
+      const targetEp =
+        epLinks.find((u) => new RegExp(`-episode-${epNum}/?$`, "i").test(u)) ||
+        epLinks.find((u) => new RegExp(`-${epNum}/?$`, "i").test(u)) ||
+        epLinks[0];
+
+      const streams = await resolveHentaimamaEpisodePage(
+        targetEp,
+        providerContext,
+        signal
+      );
+      if (streams.length > 0) return streams;
+    } catch (e: any) {
+      if (e.name === "CanceledError" || e.name === "AbortError") throw e;
+    }
+  }
+
+  return [];
+}
+
 async function fetchFromHentaiTv(
   slug: string,
   providerContext: ProviderContext,
@@ -1120,23 +1313,30 @@ export const getStream = async function ({
       ];
     }
 
-    // If link is already an nhplayer.com embed, resolve it directly
-    if (link.includes("nhplayer.com/")) {
-      const nhStreams = await resolveNhplayerEmbed(link, providerContext, signal);
-      if (nhStreams.length > 0) {
-        return sortStreams(nhStreams, isDownload, preferredQuality);
+    // If link is a hentai.tv page or nhplayer.com embed, try direct HTTP hentaimama first (no WebView needed), then nhplayer WebView
+    if (link.includes("hentai.tv/") || link.includes("nhplayer.com/")) {
+      const hmSlug = extractSlug(link);
+      if (hmSlug && link.includes("hentai.tv/")) {
+        try {
+          const hmStreams = await fetchFromHentaimama(hmSlug, providerContext, signal);
+          if (hmStreams.length > 0) {
+            return sortStreams(hmStreams, isDownload, preferredQuality);
+          }
+        } catch (e: any) {
+          if (e.name === "CanceledError" || e.name === "AbortError") throw e;
+        }
       }
-    }
 
-    // If link is a hentai.tv page, resolve embed via hentai.tv API
-    if (link.includes("hentai.tv/")) {
-      const htvStreams = await fetchFromHentaiTv(
-        extractSlug(link),
-        providerContext,
-        signal
-      );
-      if (htvStreams.length > 0) {
-        return sortStreams(htvStreams, isDownload, preferredQuality);
+      if (link.includes("nhplayer.com/")) {
+        const nhStreams = await resolveNhplayerEmbed(link, providerContext, signal);
+        if (nhStreams.length > 0) {
+          return sortStreams(nhStreams, isDownload, preferredQuality);
+        }
+      } else {
+        const htvStreams = await fetchFromHentaiTv(hmSlug, providerContext, signal);
+        if (htvStreams.length > 0) {
+          return sortStreams(htvStreams, isDownload, preferredQuality);
+        }
       }
     }
 
@@ -1185,7 +1385,18 @@ export const getStream = async function ({
       console.warn("[hanime] HStream fallback failed:", hsErr.message || hsErr);
     }
 
-    // Attempt 3: Hentai.tv + nhplayer fallback (fast when hanime.tv & hstream.moe are ISP-blocked)
+    // Attempt 3: Direct HTTP Hentaimama resolution (no WebView needed, returns direct MP4)
+    try {
+      const hmStreams = await fetchFromHentaimama(slug, providerContext, signal);
+      if (hmStreams && hmStreams.length > 0) {
+        return sortStreams(hmStreams, isDownload, preferredQuality);
+      }
+    } catch (hmErr: any) {
+      if (hmErr.name === "CanceledError" || hmErr.name === "AbortError") throw hmErr;
+      console.warn("[hanime] Hentaimama fallback failed:", hmErr.message || hmErr);
+    }
+
+    // Attempt 4: Hentai.tv + nhplayer WebView fallback
     try {
       const htvStreams = await fetchFromHentaiTv(slug, providerContext, signal);
       if (htvStreams && htvStreams.length > 0) {
@@ -1196,7 +1407,7 @@ export const getStream = async function ({
       console.warn("[hanime] Hentai.tv fallback failed:", htvErr.message || htvErr);
     }
 
-    // Attempt 4: WebView fallback (waits for Cloudflare clearance & hooks fetch/XHR/video)
+    // Attempt 5: WebView fallback (waits for Cloudflare clearance & hooks fetch/XHR/video)
     if (providerContext.openWebView) {
       const watchUrl = link.startsWith("http")
         ? link

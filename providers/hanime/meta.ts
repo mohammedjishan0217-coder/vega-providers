@@ -1,5 +1,13 @@
 import { Info, Link, ProviderContext } from "../types";
-import { extractSlug, getSearchDatabase, HSTREAM_BASE, resolveBaseUrl } from "./hanimeApi";
+import {
+  extractSlug,
+  getSearchDatabase,
+  HENTAITV_BASE,
+  HSTREAM_BASE,
+  resolveBaseUrl,
+  resolveHentaiTvImage,
+  searchHentaiTv,
+} from "./hanimeApi";
 
 function stripHtml(html: string): string {
   return html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
@@ -33,6 +41,69 @@ export const getMeta = async function ({
     const targetUrl = link.startsWith("http")
       ? link
       : `${baseUrl}${link.startsWith("/") ? "" : "/"}${link}`;
+
+    // 0. If link is from hentai.tv fallback, resolve via hentai.tv search API
+    const isHentaiTvUrl = targetUrl.includes("hentai.tv");
+    if (isHentaiTvUrl) {
+      const searchTerm = slug
+        .replace(/-episode-\d+$/i, "")
+        .replace(/-\d+$/i, "")
+        .replace(/-/g, " ")
+        .trim();
+      const videos = await searchHentaiTv(
+        providerContext.axios,
+        searchTerm || slug,
+        undefined,
+        providerContext.commonHeaders
+      );
+      const currentHtv =
+        videos.find((v) => v.slug === slug) || videos[0];
+
+      if (currentHtv) {
+        const siblings = videos
+          .filter((v) =>
+            currentHtv.titleSlug
+              ? v.titleSlug === currentHtv.titleSlug
+              : v.slug === currentHtv.slug
+          )
+          .sort((a, b) => (a.ep || 1) - (b.ep || 1));
+
+        const list = siblings.length > 0 ? siblings : [currentHtv];
+        const isSeries = list.length > 1;
+        return {
+          title: currentHtv.title || slug.replace(/-/g, " "),
+          synopsis: stripHtml(currentHtv.description || ""),
+          image: resolveHentaiTvImage(
+            currentHtv.cover || currentHtv.backdrop || currentHtv.thumb
+          ),
+          imdbId: currentHtv.slug || "hanime",
+          type: isSeries ? "series" : "movie",
+          linkList: [
+            isSeries
+              ? {
+                  title: "Episodes",
+                  directLinks: list.map((v) => ({
+                    title: v.ep ? `Episode ${v.ep}` : v.title,
+                    link: v.embedUrl || `${HENTAITV_BASE}/watch/${v.slug}`,
+                    type: "series" as const,
+                  })),
+                }
+              : {
+                  title: "Full Video",
+                  directLinks: [
+                    {
+                      title: currentHtv.title || "Play Video",
+                      link:
+                        currentHtv.embedUrl ||
+                        `${HENTAITV_BASE}/watch/${currentHtv.slug}`,
+                      type: "movie" as const,
+                    },
+                  ],
+                },
+          ],
+        };
+      }
+    }
 
     // 1. Primary: lookup in search_hvs database (avoids Cloudflare 403 on hanime.tv HTML)
     const isHstreamUrl = targetUrl.includes("hstream.moe");

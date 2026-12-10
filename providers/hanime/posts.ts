@@ -2,9 +2,13 @@ import { Post, ProviderContext } from "../types";
 import {
   getSearchDatabase,
   HanimeSearchItem,
+  HENTAITV_BASE,
   HSTREAM_BASE,
   normalizeText,
+  parseHentaiTvRscVideos,
   resolveBaseUrl,
+  resolveHentaiTvImage,
+  searchHentaiTv,
 } from "./hanimeApi";
 
 function toPosts(items: HanimeSearchItem[], baseUrl: string): Post[] {
@@ -19,6 +23,66 @@ function toPosts(items: HanimeSearchItem[], baseUrl: string): Post[] {
     }
   }
   return posts;
+}
+
+async function fetchHentaiTvCatalogFallback(
+  filter: string,
+  page: number,
+  providerContext: ProviderContext,
+  signal?: AbortSignal
+): Promise<Post[]> {
+  try {
+    const ua =
+      providerContext.commonHeaders?.["User-Agent"] ||
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+    if (filter && filter.startsWith("/browse/tags/")) {
+      const rawTag = filter.replace("/browse/tags/", "").split("?")[0];
+      const tag = decodeURIComponent(rawTag).trim();
+      const videos = await searchHentaiTv(
+        providerContext.axios,
+        tag,
+        signal,
+        providerContext.commonHeaders
+      );
+      if (videos.length > 0) {
+        const pageSize = 24;
+        const start = (page - 1) * pageSize;
+        return videos.slice(start, start + pageSize).map((v) => ({
+          title: v.ep ? `${v.title} (Ep ${v.ep})` : v.title,
+          link: `${HENTAITV_BASE}/watch/${v.slug}`,
+          image: resolveHentaiTvImage(v.cover || v.thumb),
+        }));
+      }
+    }
+
+    const url =
+      filter === "/browse/trending"
+        ? `${HENTAITV_BASE}/trending`
+        : `${HENTAITV_BASE}/browse?page=${page}`;
+
+    const res = await providerContext.axios.get(url, {
+      headers: {
+        ...providerContext.commonHeaders,
+        "User-Agent": ua,
+        Referer: `${HENTAITV_BASE}/`,
+      },
+      timeout: 8000,
+      signal,
+    });
+    if (typeof res?.data !== "string") return [];
+    const videos = parseHentaiTvRscVideos(res.data);
+    const pageSize = 24;
+    const start = filter === "/browse/trending" ? (page - 1) * pageSize : 0;
+    return videos.slice(start, start + pageSize).map((v) => ({
+      title: v.title,
+      link: `${HENTAITV_BASE}/watch/${v.slug}`,
+      image: resolveHentaiTvImage(v.cover || v.thumb),
+    }));
+  } catch (e: any) {
+    if (e.name === "CanceledError" || e.name === "AbortError") throw e;
+    return [];
+  }
 }
 
 async function fetchHstreamPostsFallback(
@@ -37,7 +101,7 @@ async function fetchHstreamPostsFallback(
         "User-Agent": ua,
         Referer: `${HSTREAM_BASE}/`,
       },
-      timeout: 15000,
+      timeout: 6000,
       signal,
     });
 
@@ -55,10 +119,7 @@ async function fetchHstreamPostsFallback(
       if (seen.has(fullLink)) return;
 
       const imgEl = $(el).find("img").first();
-      let image =
-        imgEl.attr("data-src") ||
-        imgEl.attr("src") ||
-        "";
+      let image = imgEl.attr("data-src") || imgEl.attr("src") || "";
       if (image && !image.startsWith("http")) {
         image = `${HSTREAM_BASE}${image.startsWith("/") ? "" : "/"}${image}`;
       }
@@ -149,7 +210,16 @@ export const getPosts = async function ({
       return toPosts(list.slice(startIndex, startIndex + pageSize), baseUrl);
     }
 
-    // Fallback when search_hvs is unreachable
+    // Fast fallback 1: hentai.tv
+    const htvPosts = await fetchHentaiTvCatalogFallback(
+      filter,
+      currentPage,
+      providerContext,
+      signal
+    );
+    if (htvPosts.length > 0) return htvPosts;
+
+    // Fallback 2: hstream.moe
     const orderParam = filter.includes("views")
       ? "view-desc"
       : filter.includes("likes")
@@ -250,7 +320,24 @@ export const getSearchPosts = async function ({
       );
     }
 
-    // Fallback when search_hvs is unreachable
+    // Fast fallback 1: hentai.tv JSON API
+    const htvVideos = await searchHentaiTv(
+      providerContext.axios,
+      rawQuery,
+      signal,
+      providerContext.commonHeaders
+    );
+    if (htvVideos.length > 0) {
+      const pageSize = 24;
+      const startIndex = (currentPage - 1) * pageSize;
+      return htvVideos.slice(startIndex, startIndex + pageSize).map((v) => ({
+        title: v.ep ? `${v.title} (Ep ${v.ep})` : v.title,
+        link: `${HENTAITV_BASE}/watch/${v.slug}`,
+        image: resolveHentaiTvImage(v.cover || v.thumb),
+      }));
+    }
+
+    // Fallback 2: hstream.moe
     const fallbackUrl = `${HSTREAM_BASE}/search?search=${encodeURIComponent(
       rawQuery
     )}&page=${currentPage}`;

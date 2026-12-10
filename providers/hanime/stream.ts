@@ -1,5 +1,11 @@
 import { ProviderContext, Stream, TextTracks } from "../types";
-import { extractSlug, HSTREAM_BASE, resolveBaseUrl } from "./hanimeApi";
+import {
+  extractSlug,
+  HENTAITV_BASE,
+  HSTREAM_BASE,
+  resolveBaseUrl,
+  searchHentaiTv,
+} from "./hanimeApi";
 
 const INSECURE_SECRET = "htv-insecure-handshake-v1";
 const INSECURE_AAD = "htv-insecure-v1";
@@ -547,7 +553,7 @@ async function executeDirectHandshake(
       Referer: `${baseUrl}/`,
       Origin: origin,
     },
-    timeout: 15000,
+    timeout: 6000,
     signal,
   });
   const csrf = csrfRes.data?.csrf_token;
@@ -848,6 +854,189 @@ function sortStreams(streams: Stream[], isDownload?: boolean, preferredQuality?:
   });
 }
 
+function buildWebViewCaptureScript(refererOrigin: string, serverLabel: string): string {
+  return `
+    (function() {
+      if (window.__htvHooked) return true;
+      window.__htvHooked = true;
+      var sent = false;
+      function postStreams(list) {
+        if (sent || !list || !list.length) return;
+        sent = true;
+        if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
+          window.ReactNativeWebView.postMessage(JSON.stringify({ __waf: true, data: list }));
+        }
+      }
+      function matchStreamUrl(url) {
+        if (!url || typeof url !== "string") return null;
+        if (url.indexOf(".m3u8") !== -1) return "m3u8";
+        if (url.indexOf(".mpd") !== -1) return "mpd";
+        if (url.indexOf(".mp4") !== -1 && url.indexOf("http") === 0) return "mp4";
+        return null;
+      }
+
+      if (window.location.pathname.indexOf("/v/") === 0) {
+        var redirectTimer = setInterval(function() {
+          try {
+            var li = document.querySelector(".servers ul li[data-id]");
+            var did = li && li.getAttribute("data-id");
+            if (did) {
+              clearInterval(redirectTimer);
+              window.location.replace(did);
+            }
+          } catch (e) {}
+        }, 300);
+      }
+
+      var origFetch = window.fetch;
+      if (origFetch) {
+        window.fetch = async function() {
+          var url = "";
+          try { url = String(arguments[0] && arguments[0].url ? arguments[0].url : arguments[0]); } catch (e) {}
+          var t = matchStreamUrl(url);
+          if (t) {
+            postStreams([{ server: "${serverLabel}", link: url, type: t, headers: { "Referer": "${refererOrigin}/", "Origin": "${refererOrigin}" } }]);
+          }
+          return origFetch.apply(this, arguments);
+        };
+      }
+
+      var origOpen = XMLHttpRequest.prototype.open;
+      XMLHttpRequest.prototype.open = function(method, url) {
+        try {
+          var t = matchStreamUrl(String(url));
+          if (t) {
+            postStreams([{ server: "${serverLabel}", link: String(url), type: t, headers: { "Referer": "${refererOrigin}/", "Origin": "${refererOrigin}" } }]);
+          }
+        } catch (e) {}
+        return origOpen.apply(this, arguments);
+      };
+
+      var timer = setInterval(function() {
+        if (sent) { clearInterval(timer); return; }
+        try {
+          var v = document.querySelector("video");
+          var src = v && (v.currentSrc || v.src || (v.querySelector("source") && v.querySelector("source").src));
+          if (src && src.indexOf("http") === 0) {
+            postStreams([{
+              server: "${serverLabel}",
+              link: src,
+              type: src.indexOf(".m3u8") !== -1 ? "m3u8" : (src.indexOf(".mpd") !== -1 ? "mpd" : "mp4"),
+              headers: { "Referer": "${refererOrigin}/", "Origin": "${refererOrigin}" }
+            }]);
+          }
+        } catch (e) {}
+      }, 600);
+    })();
+    true;
+  `;
+}
+
+async function resolveNhplayerEmbed(
+  embedUrl: string,
+  providerContext: ProviderContext,
+  signal?: AbortSignal
+): Promise<Stream[]> {
+  if (!providerContext.openWebView) return [];
+  const ua =
+    providerContext.commonHeaders?.["User-Agent"] ||
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+  let targetPlayerUrl = embedUrl;
+  let subtitles: TextTracks | undefined;
+
+  try {
+    const res = await providerContext.axios.get(embedUrl, {
+      headers: {
+        ...providerContext.commonHeaders,
+        "User-Agent": ua,
+        Referer: `${HENTAITV_BASE}/`,
+      },
+      timeout: 8000,
+      signal,
+    });
+    if (typeof res?.data === "string") {
+      const $ = providerContext.cheerio.load(res.data);
+      const dataId = $(".servers ul li[data-id]").first().attr("data-id");
+      if (dataId) {
+        targetPlayerUrl = dataId.startsWith("http")
+          ? dataId
+          : `https://nhplayer.com${dataId.startsWith("/") ? "" : "/"}${dataId}`;
+        const sMatch = dataId.match(/[?&]s=([^&]+)/);
+        if (sMatch && sMatch[1]) {
+          try {
+            const subUri = utf8Decode(
+              fromBase64Url(decodeURIComponent(sMatch[1]))
+            );
+            if (subUri.startsWith("http")) {
+              subtitles = [
+                {
+                  title: "English",
+                  language: "en",
+                  type: "application/x-subrip",
+                  uri: subUri,
+                },
+              ];
+            }
+          } catch {}
+        }
+      }
+    }
+  } catch (e: any) {
+    if (e.name === "CanceledError" || e.name === "AbortError") throw e;
+  }
+
+  const result = await providerContext.openWebView(targetPlayerUrl, {
+    title: "Loading Video Stream...",
+    timeoutMs: 35000,
+    injectedJavaScript: buildWebViewCaptureScript(
+      "https://nhplayer.com",
+      "Hentai.tv (1080p)"
+    ),
+  });
+
+  let data = result?.data;
+  if (typeof data === "string") {
+    try {
+      data = JSON.parse(data);
+    } catch {}
+  }
+  if (Array.isArray(data) && data.length > 0) {
+    return data
+      .filter((s) => s && s.link)
+      .map((s) => ({
+        ...s,
+        quality: s.quality || "1080p",
+        ...(subtitles ? { subtitles } : {}),
+      }));
+  }
+  return [];
+}
+
+async function fetchFromHentaiTv(
+  slug: string,
+  providerContext: ProviderContext,
+  signal?: AbortSignal
+): Promise<Stream[]> {
+  const { query, epNum } = parseSlugForQuery(slug);
+  const searchTerm = query || slug.replace(/-/g, " ");
+  const videos = await searchHentaiTv(
+    providerContext.axios,
+    searchTerm,
+    signal,
+    providerContext.commonHeaders
+  );
+  if (videos.length === 0) return [];
+
+  const exact =
+    videos.find((v) => v.slug === slug) ||
+    videos.find((v) => v.ep === epNum) ||
+    videos[0];
+  if (!exact?.embedUrl) return [];
+
+  return resolveNhplayerEmbed(exact.embedUrl, providerContext, signal);
+}
+
 export const getStream = async function ({
   link,
   type,
@@ -888,6 +1077,26 @@ export const getStream = async function ({
       ];
     }
 
+    // If link is already an nhplayer.com embed, resolve it directly
+    if (link.includes("nhplayer.com/")) {
+      const nhStreams = await resolveNhplayerEmbed(link, providerContext, signal);
+      if (nhStreams.length > 0) {
+        return sortStreams(nhStreams, isDownload, preferredQuality);
+      }
+    }
+
+    // If link is a hentai.tv page, resolve embed via hentai.tv API
+    if (link.includes("hentai.tv/")) {
+      const htvStreams = await fetchFromHentaiTv(
+        extractSlug(link),
+        providerContext,
+        signal
+      );
+      if (htvStreams.length > 0) {
+        return sortStreams(htvStreams, isDownload, preferredQuality);
+      }
+    }
+
     // If link is already an hstream.moe page, resolve it directly first
     if (link.includes("hstream.moe/hentai/")) {
       try {
@@ -917,12 +1126,12 @@ export const getStream = async function ({
     } catch (directErr: any) {
       if (directErr.name === "CanceledError" || directErr.name === "AbortError") throw directErr;
       console.warn(
-        "[hanime] Direct handshake failed, trying hstream fallback:",
+        "[hanime] Direct handshake failed, trying fallbacks:",
         directErr.message || directErr
       );
     }
 
-    // Attempt 2: Direct HStream resolution (no Cloudflare, fast MP4 + DASH + subtitles)
+    // Attempt 2: Direct HStream resolution
     try {
       const hstreamStreams = await fetchFromHstream(slug, providerContext, signal);
       if (hstreamStreams && hstreamStreams.length > 0) {
@@ -933,79 +1142,27 @@ export const getStream = async function ({
       console.warn("[hanime] HStream fallback failed:", hsErr.message || hsErr);
     }
 
-    // Attempt 3: WebView fallback (waits for Cloudflare clearance & hooks fetch/XHR/video)
+    // Attempt 3: Hentai.tv + nhplayer fallback (fast when hanime.tv & hstream.moe are ISP-blocked)
+    try {
+      const htvStreams = await fetchFromHentaiTv(slug, providerContext, signal);
+      if (htvStreams && htvStreams.length > 0) {
+        return sortStreams(htvStreams, isDownload, preferredQuality);
+      }
+    } catch (htvErr: any) {
+      if (htvErr.name === "CanceledError" || htvErr.name === "AbortError") throw htvErr;
+      console.warn("[hanime] Hentai.tv fallback failed:", htvErr.message || htvErr);
+    }
+
+    // Attempt 4: WebView fallback (waits for Cloudflare clearance & hooks fetch/XHR/video)
     if (providerContext.openWebView) {
       const watchUrl = link.startsWith("http")
         ? link
         : `${baseUrl}/videos/hentai/${slug}`;
 
-      const injectedCode = `
-        (function() {
-          if (window.__htvHooked) return true;
-          window.__htvHooked = true;
-          var sent = false;
-          function postStreams(list) {
-            if (sent || !list || !list.length) return;
-            sent = true;
-            if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
-              window.ReactNativeWebView.postMessage(JSON.stringify({ __waf: true, data: list }));
-            }
-          }
-          function matchStreamUrl(url) {
-            if (!url || typeof url !== "string") return null;
-            if (url.indexOf(".m3u8") !== -1) return "m3u8";
-            if (url.indexOf(".mpd") !== -1) return "mpd";
-            if (url.indexOf(".mp4") !== -1 && url.indexOf("http") === 0) return "mp4";
-            return null;
-          }
-
-          var origFetch = window.fetch;
-          if (origFetch) {
-            window.fetch = async function() {
-              var url = "";
-              try { url = String(arguments[0] && arguments[0].url ? arguments[0].url : arguments[0]); } catch (e) {}
-              var t = matchStreamUrl(url);
-              if (t) {
-                postStreams([{ server: "Hanime WebView", link: url, type: t, headers: { "Referer": "${baseUrl}/", "Origin": "${baseUrl}" } }]);
-              }
-              return origFetch.apply(this, arguments);
-            };
-          }
-
-          var origOpen = XMLHttpRequest.prototype.open;
-          XMLHttpRequest.prototype.open = function(method, url) {
-            try {
-              var t = matchStreamUrl(String(url));
-              if (t) {
-                postStreams([{ server: "Hanime WebView", link: String(url), type: t, headers: { "Referer": "${baseUrl}/", "Origin": "${baseUrl}" } }]);
-              }
-            } catch (e) {}
-            return origOpen.apply(this, arguments);
-          };
-
-          var timer = setInterval(function() {
-            if (sent) { clearInterval(timer); return; }
-            try {
-              var v = document.querySelector("video");
-              var src = v && (v.currentSrc || v.src || (v.querySelector("source") && v.querySelector("source").src));
-              if (src && src.indexOf("http") === 0) {
-                postStreams([{
-                  server: "Hanime WebView",
-                  link: src,
-                  type: src.indexOf(".m3u8") !== -1 ? "m3u8" : (src.indexOf(".mpd") !== -1 ? "mpd" : "mp4"),
-                  headers: { "Referer": "${baseUrl}/", "Origin": "${baseUrl}" }
-                }]);
-              }
-            } catch (e) {}
-          }, 1200);
-        })();
-        true;
-      `;
-
       const result = await providerContext.openWebView(watchUrl, {
         title: "Loading Hanime Stream...",
         timeoutMs: 45000,
-        injectedJavaScript: injectedCode,
+        injectedJavaScript: buildWebViewCaptureScript(baseUrl, "Hanime WebView"),
       });
 
       let data = result?.data;
